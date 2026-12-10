@@ -16,6 +16,7 @@ new Vue({
     renameCarpetaNombre: '',
     renameCarpetaSel: null,
     carpetas: [],
+    eliminandoCarpeta: false,
     archivos: [],
     archivosTotal: 0,
     ultimosArchivos: [],
@@ -240,10 +241,40 @@ new Vue({
       });
     },
 
-    eliminarCarpeta(c) {
-      if (confirm("¿Eliminar carpeta?"))
-        fetch("../backend/carpetas.php?id=" + c.id, { method: "DELETE" })
-          .then(() => this.cargarCarpetas());
+    async eliminarCarpeta(c) {
+      if (!this.user || !this.user.admin || !c || !c.id || this.eliminandoCarpeta) return;
+      const aviso = '¿Eliminar la carpeta "' + c.nombre + '" del sistema?\n\n' +
+        'Se eliminarán todas sus subcarpetas y los registros de documentos de todos los usuarios, incluidos comentarios y estados de revisión.\n\n' +
+        'Los archivos físicos permanecerán en el servidor. No se generará un backup adicional ni se podrán restaurar los registros desde el gestor.\n\n¿Desea continuar?';
+      if (!confirm(aviso)) return;
+      this.eliminandoCarpeta = true;
+      try {
+        const r = await api("../backend/carpetas.php?id=" + encodeURIComponent(c.id), { method: "DELETE" });
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.msg || "No se pudo eliminar la carpeta.");
+        const ids = new Set(d.ids_eliminados.map(String));
+        const idx = this.breadcrumb.findIndex(item => ids.has(String(item.id)));
+        if (idx !== -1) {
+          this.breadcrumb = this.breadcrumb.slice(0, idx);
+          this.carpetaPadre = this.breadcrumb[this.breadcrumb.length - 1] || null;
+          this.carpetaSeleccionada = this.carpetaPadre;
+          this.archivos = [];
+        } else if (this.carpetaSeleccionada && ids.has(String(this.carpetaSeleccionada.id))) {
+          this.carpetaSeleccionada = null;
+          this.archivos = [];
+        }
+        this.cargarCarpetas();
+        if (this.carpetaSeleccionada) this.cargarArchivos();
+        this.cargarStats();
+        this.cargarUltimosArchivos();
+        alert(d.msg);
+      } catch (e) {
+        alert("No se pudo confirmar la eliminación. " + (e.message || "Compruebe la conexión y vuelva a cargar la página."));
+        this.cargarCarpetas();
+        if (this.carpetaSeleccionada) this.cargarArchivos();
+      } finally {
+        this.eliminandoCarpeta = false;
+      }
     },
 
     seleccionarCarpeta(c) {
