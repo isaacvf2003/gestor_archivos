@@ -36,15 +36,21 @@ function getCarpeta($pdo, $id) {
 }
 
 /** Devuelve IDs de todo el subárbol (incluye $id) */
-function idsSubarbol($pdo, $id) {
+/** Recorre y bloquea el subárbol de carpetas dentro de la transacción. */
+function idsSubarbol(PDO $pdo, int $id): array {
   $ids = [];
+  $vistos = [];
   $stack = [$id];
+  $hijos = $pdo->prepare("SELECT id FROM carpetas WHERE id_padre=? ORDER BY id FOR UPDATE");
   while ($stack) {
     $cur = array_pop($stack);
+    if (isset($vistos[$cur])) {
+      throw new RuntimeException('Jerarquía de carpetas inválida');
+    }
+    $vistos[$cur] = true;
     $ids[] = $cur;
-    $st = $pdo->prepare("SELECT id FROM carpetas WHERE id_padre=?");
-    $st->execute([$cur]);
-    foreach ($st->fetchAll(PDO::FETCH_COLUMN,0) as $hijo) {
+    $hijos->execute([$cur]);
+    foreach ($hijos->fetchAll(PDO::FETCH_COLUMN, 0) as $hijo) {
       $stack[] = (int)$hijo;
     }
   }
@@ -95,13 +101,59 @@ if ($_SERVER['REQUEST_METHOD']==='POST'){
     exit;
 }
 
-/* ===================== ELIMINAR (admin) -> SOLO BD ===================== */
-if ($_SERVER['REQUEST_METHOD']==='DELETE'){
-    if (empty($_SESSION['es_admin'])) { http_response_code(401); echo 'No autorizado'; exit; }
-    $id = intval($_GET['id'] ?? 0);
-    $pdo->prepare("DELETE FROM carpetas WHERE id=?")->execute([$id]);
-    echo json_encode(['ok'=>true,'msg'=>'Carpeta eliminada del gestor (físico conservado).']);
+/* ELIMINAR (admin): solo registros; nunca modificar el sistema de archivos. */
+if ($_SERVER['REQUEST_METHOD']==='DELETE') {
+  if (empty($_SESSION['es_admin'])) {
+    http_response_code(403);
+    echo json_encode(['ok'=>false,'msg'=>'No autorizado']);
     exit;
+  }
+  $id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
+  if ($id === false) {
+    http_response_code(400);
+    echo json_encode(['ok'=>false,'msg'=>'ID de carpeta inválido']);
+    exit;
+  }
+  try {
+    $pdo->beginTransaction();
+    $raiz = $pdo->prepare("SELECT id FROM carpetas WHERE id=? FOR UPDATE");
+    $raiz->execute([$id]);
+    if ($raiz->fetchColumn() === false) {
+      $pdo->rollBack();
+      http_response_code(404);
+      echo json_encode(['ok'=>false,'msg'=>'La carpeta no existe']);
+      exit;
+    }
+    $raiz->closeCursor();
+    $ids = idsSubarbol($pdo, $id);
+    $borrarArchivos = $pdo->prepare("DELETE FROM archivos WHERE id_carpeta=?");
+    $borrarCarpeta = $pdo->prepare("DELETE FROM carpetas WHERE id=?");
+    $totalArchivos = 0;
+
+    // InnoDB verifica la FK id_padre inmediatamente: primero los descendientes.
+    foreach (array_reverse($ids) as $carpetaId) {
+      $borrarArchivos->execute([$carpetaId]);
+      $totalArchivos += $borrarArchivos->rowCount();
+      $borrarCarpeta->execute([$carpetaId]);
+      if ($borrarCarpeta->rowCount() !== 1) {
+        throw new RuntimeException('No se pudo eliminar una carpeta del subárbol');
+      }
+    }
+    $pdo->commit();
+    echo json_encode([
+      'ok'=>true,
+      'msg'=>'Carpeta y subcarpetas eliminadas del gestor. Los archivos físicos permanecen en el servidor.',
+      'ids_eliminados'=>$ids,
+      'carpetas_eliminadas'=>count($ids),
+      'registros_eliminados'=>$totalArchivos
+    ]);
+  } catch (Throwable $e) {
+    if ($pdo->inTransaction()) $pdo->rollBack();
+    error_log('Error al eliminar carpeta: ' . $e->getMessage());
+    http_response_code(500);
+    echo json_encode(['ok'=>false,'msg'=>'No se pudo eliminar la carpeta. Se canceló el borrado de registros.']);
+  }
+  exit;
 }
 
 /* ===================== RENOMBRAR (admin) ===================== */
